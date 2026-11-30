@@ -478,11 +478,29 @@ function setSession(v) { v ? localStorage.setItem("session", JSON.stringify(v)) 
 async function dbRows(table, filters) {
   const app = await tcbReady();
   if (!app) throw new Error("Cloud storage is not configured.");
-  let q = app.rdb().from(table).select("*");
+  // students: only the four public columns — the password hash is not readable by visitors
+  // any more once cloudbase-hide-password-hashes.sql has run
+  let q = app.rdb().from(table).select(table === "students" ? "n,name,cls,changed" : "*");
   Object.keys(filters || {}).forEach(k => { q = q.eq(k, filters[k]); });
   const r = await q;
   if (r.error) throw r.error;
   return r.data || [];
+}
+/* Sign-in check. The password hash is compared inside the database function student_login(), so
+   the stored hashes never reach a browser (cloudbase-hide-password-hashes.sql). While that function
+   does not exist yet, the earlier lookup is used. Returns the account row (without the hash) or []. */
+async function studentLoginRows(email, pinHash) {
+  const app = await tcbReady();
+  if (!app) throw new Error("Cloud storage is not configured.");
+  let r = null;
+  try { r = await app.rdb().rpc("student_login", { p_n: email, p_pin: pinHash }); }
+  catch (e) { r = { error: e }; }
+  if (r && !r.error) return r.data && typeof r.data === "object" ? [r.data] : [];
+  // Any other answer (usually: the function has not been created yet) → the earlier lookup, so that
+  // sign-in keeps working whatever the database answers. It fails only if that lookup fails too.
+  const q = await app.rdb().from("students").select("*").eq("n", email);
+  if (q.error) throw q.error;
+  return (q.data || []).filter(row => row.pin === pinHash);
 }
 async function hasAccount(name) {
   if (!cloudOn() || !name) return false;
@@ -526,6 +544,7 @@ function renderAccount() {
       <div class="listhead">Choose your own password</div>
       <p class="footnote" style="margin-top:4px">Your account still uses the class starting password, which everyone knows. Pick a password of your own to keep your results private — you can do this <b>once</b>.</p>
       <div class="namebar">
+        <input type="password" id="np0" autocomplete="current-password" placeholder="Current password (123456 unless you changed it)">
         <input type="password" id="np1" autocomplete="new-password" placeholder="New password (4–32 characters)">
         <input type="password" id="np2" autocomplete="new-password" placeholder="Repeat new password">
         <button onclick="changePassword()">Save new password</button>
@@ -568,18 +587,13 @@ async function accountSignIn() {
   document.querySelectorAll("button").forEach(b => { b.disabled = true; });
   try {
     let rows = [];
-    try { rows = await dbRows("students", { n: email }); }
+    try { rows = await studentLoginRows(email, await MB_pinHash(email, pass)); }
     catch (e) {
       errEl.textContent = "Accounts are not available right now (" + (e.code || e.message || e) + ").";
       return;
     }
     if (!rows.length) {
-      errEl.textContent = "No account exists for " + email + ". Accounts are created by your teacher — check the address you typed (it is the one on the class roster).";
-      return;
-    }
-    if (rows[0].pin !== await MB_pinHash(email, pass)) {
-      errEl.textContent = "That password does not match this account.";
-      passEl.focus();
+      errEl.textContent = "No account matches that email and password. Check both — the email is the one on the class roster, the password is 123456 until it is changed.";
       return;
     }
     localStorage.setItem("accEmail", email);
@@ -602,8 +616,10 @@ function skipPasswordChange() {
 }
 async function changePassword() {
   const me = session(), errEl = document.getElementById("pwErr");
+  const p0 = document.getElementById("np0").value;
   const p1 = document.getElementById("np1").value, p2 = document.getElementById("np2").value;
   errEl.textContent = "";
+  if (!p0) { errEl.textContent = "Enter your current password as well."; return; }
   if (!MB_validPassword(p1)) { errEl.textContent = "Use 4 to 32 characters: letters, digits or !@#$%^&*_.-"; return; }
   if (p1 === MB_DEFAULT_PASSWORD) { errEl.textContent = "Choose a different password from the starting one."; return; }
   if (p1 !== p2) { errEl.textContent = "The two passwords do not match."; document.getElementById("np2").focus(); return; }
@@ -611,13 +627,19 @@ async function changePassword() {
   document.querySelectorAll("button").forEach(b => { b.disabled = true; });
   try {
     const app = await tcbReady();
-    const r = await app.rdb().from("students").update({ pin: await MB_pinHash(me.n, p1), changed: true }).eq("n", me.n);
+    // Visitors can no longer change a password directly. The change goes through student_change_pin(),
+    // which sets the new one only when the old one is given (cloudbase-teacher-lock.sql).
+    const r = await app.rdb().rpc("student_change_pin", { p_n: me.n, p_old: await MB_pinHash(me.n, p0), p_new: await MB_pinHash(me.n, p1) });
     if (r.error) throw r.error;
+    if (!r.data) { errEl.textContent = "That is not your current password. It is 123456 unless you have already changed it."; return; }
     setSession({ n: me.n, name: me.name, changed: true, t: me.t });
     pwJustChanged = true;
     renderAccount();
   } catch (e) {
-    errEl.textContent = "Could not save the new password: " + (e.message || e);
+    const text = String((e && (e.message || e.code)) || e);
+    errEl.textContent = /PGRST202|function|rpc|not found|404/i.test(text)
+      ? "Password change is not set up on the server yet — ask your teacher to reset it for now."
+      : "Could not save the new password: " + text;
   } finally {
     document.querySelectorAll("button").forEach(b => { b.disabled = false; });
   }
@@ -894,7 +916,7 @@ function renderTLHome() {
     ${accBar}
     <div class="listhead">Topical Learning · interactive courses</div>
     ${cards}
-    <div class="footnote">Each course is a full self-study unit: fill-in concept builders, worked examples from the Cambridge Coursebook with instant feedback, practice sets, checkpoint quizzes and free-hand sketching with Apple Pencil.<br><a class="tlink" href="teacher.html">Teacher view</a></div>
+    <div class="footnote">Each course is a full self-study unit: fill-in concept builders, worked examples from the Cambridge Coursebook with instant feedback, practice sets, checkpoint quizzes and free-hand sketching with Apple Pencil.</div>
   </main>`;
 }
 
@@ -1216,7 +1238,7 @@ function renderLevelHome() {
     <div class="listhead">${heading}${hasBank ? ` · ${total} questions` : ""}</div>
     ${level === "Pre-IB" ? preibHubCardHTML() : ""}
     ${cards}${emptyCard}
-    <div class="footnote">Every question keeps its original diagram or structure, so figures stay exact. Your score is shown immediately after submission, with the correct answer for each question.${ENTRY ? "" : `<br><a class="tlink" href="teacher.html">Teacher view</a>`}</div>
+    <div class="footnote">Every question keeps its original diagram or structure, so figures stay exact. Your score is shown immediately after submission, with the correct answer for each question.</div>
   </main>`;
 }
 

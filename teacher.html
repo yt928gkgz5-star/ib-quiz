@@ -20,15 +20,43 @@ td.num { font-variant-numeric: tabular-nums; }
 .stat b { color: var(--navy-deep); font-size: 18px; font-weight: 600; display: block; }
 .ck.sub { margin-left: 18px; font-size: 12px; opacity: .85; }
 .ck.sub .cnt { font-weight: 400; }
+
+/* teacher sign-in gate */
+.gate { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--navy-deep, #072B4E); }
+.gate[hidden] { display: none; }
+.gatecard { width: 100%; max-width: 420px; background: #fff; border-radius: 16px; padding: 26px 24px; box-shadow: 0 18px 50px rgba(0,0,0,.35); }
+.gatecard h1 { font-size: 21px; margin: 6px 0 6px; color: var(--ink, #17202E); }
+.gatecard p { font-size: 13.5px; line-height: 1.6; color: var(--muted, #64748B); }
+.gatecard input { width: 100%; box-sizing: border-box; margin-top: 10px; padding: 11px 12px; border: 1px solid var(--line, #DCE3EC); border-radius: 8px; font-size: 14px; }
+.gatecard button { width: 100%; margin-top: 14px; padding: 12px; font-size: 14px; }
+.gatecard .err { min-height: 18px; }
+.gatebar { display: flex; align-items: center; gap: 10px; justify-content: flex-end; font-size: 12px; color: #CFE3F6; }
+.gatebar[hidden] { display: none; }
+.gatebar .ghost { padding: 5px 10px; font-size: 12px; background: transparent; color: #fff; border-color: rgba(255,255,255,.45); }
+#pageHead[hidden], #pageMain[hidden] { display: none; }
 </style>
 </head>
 <body>
-<header class="site small"><div class="inner">
+<!-- Teacher sign-in. The page is empty for anyone who is not signed in with the teacher account. -->
+<div id="gate" class="gate">
+  <div class="gatecard">
+    <div class="kicker" style="color:#9DC0E4">Teacher sign-in</div>
+    <h1>This page is private</h1>
+    <p>Sign in with your CloudBase teacher account. Students and visitors can reach this address but cannot sign in, and the database refuses every change from anyone who is not signed in.</p>
+    <input id="gateEmail" type="email" autocomplete="username" placeholder="Email" onkeydown="if (event.key === 'Enter') gateSignIn(document.getElementById('gateBtn'))">
+    <input id="gatePass" type="password" autocomplete="current-password" placeholder="Password" onkeydown="if (event.key === 'Enter') gateSignIn(document.getElementById('gateBtn'))">
+    <button id="gateBtn" onclick="gateSignIn(this)">Sign in</button>
+    <div class="err" id="gateErr"></div>
+    <div class="footnote">Forgot the password? Reset it in the CloudBase console under 身份认证 → 用户管理.</div>
+  </div>
+</div>
+<header class="site small" id="pageHead" hidden><div class="inner">
+  <div class="gatebar" id="gateBar" hidden><span id="gateWho"></span><button class="ghost" onclick="gateSignOut()">Sign out</button></div>
   <div class="back" onclick="location.href='index.html'">← Student site</div>
   <h1>Teacher view</h1>
   <p>Generate class access codes so only the right class can open a chapter — then collect score codes and export a CSV for ManageBac.</p>
 </div></header>
-<main class="wrap">
+<main class="wrap" id="pageMain" hidden>
   <section class="card" id="taskCard">
     <div class="listhead">1 · Set tasks for a class</div>
     <p class="footnote" style="margin-top:4px">Pick the class and tick the quizzes to open, then press <b>Open selected</b>. Every student of that class who signs in sees them under <b>My tasks</b> until you remove them here. Nothing else is open for them.</p>
@@ -702,16 +730,93 @@ function clearAll() {
 
 /* ---- section 4: cloud results (CloudBase "attempts" collection) ---- */
 let _tcbApp = null;
-async function tcbReady() {
+async function tcbApp() {
   if (typeof TCB_ENV === "undefined" || !TCB_ENV || typeof cloudbase === "undefined")
     throw new Error("Cloud env id is not configured yet (cloud-config.js).");
-  if (!_tcbApp) {
+  if (!_tcbApp)
     _tcbApp = cloudbase.init({ env: TCB_ENV, region: (typeof TCB_REGION !== "undefined" && TCB_REGION) || "ap-shanghai" });
-    const r = await _tcbApp.auth.signInAnonymously();
-    if (r && r.error) throw r.error;
-  }
   return _tcbApp;
 }
+
+/* ---- teacher sign-in: this page only works for a signed-in teacher account ---- */
+/* It never signs in to the database anonymously any more. Requests carry the signed-in
+   account, and cloudbase-teacher-lock.sql takes every write away from the anonymous role, so
+   reaching this file without the teacher account gives access to nothing. */
+const GATE_MSG = "Sign in with your teacher account first.";
+function gateEl(id) { return document.getElementById(id); }
+function jwtClaims(tok) {
+  try {
+    const b = String(tok).split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(b + "=".repeat((4 - b.length % 4) % 4)));
+  } catch (e) { return {}; }
+}
+function isTeacherToken(tok) {
+  const c = jwtClaims(tok);
+  if (c.is_anonymous === true || c.role === "anon" || String(c.scope || "").toLowerCase() === "anonymous") return false;
+  return c.role === "authenticated" || !!c.email;
+}
+/* { email } for the signed-in teacher, or null */
+async function gateState() {
+  let tok = "";
+  try { tok = await (await tcbApp()).auth.getAccessToken(); } catch (e) { tok = ""; }
+  if (tok && isTeacherToken(tok)) return { email: jwtClaims(tok).email || "" };
+  let info = null;
+  try { info = await (await tcbApp()).auth.getUserInfo(); } catch (e) { info = null; }
+  if (info && info.data && info.data.userInfo) info = info.data.userInfo;
+  if (!info || info.is_anonymous === true) return null;
+  return info.email ? { email: String(info.email) } : null;
+}
+function showGate(msg) {
+  gateEl("gate").hidden = false; gateEl("pageHead").hidden = true; gateEl("pageMain").hidden = true; gateEl("gateBar").hidden = true;
+  if (msg) gateEl("gateErr").textContent = msg;
+}
+function openGate(email) {
+  gateEl("gate").hidden = true; gateEl("pageHead").hidden = false; gateEl("pageMain").hidden = false; gateEl("gateBar").hidden = false;
+  gateEl("gateWho").textContent = email ? "Signed in as " + email : "Signed in";
+}
+/* every cloud call of this page goes through here, so each one re-checks the identity */
+async function tcbReady() {
+  const app = await tcbApp();
+  const who = await gateState();
+  if (!who) { showGate(""); throw new Error(GATE_MSG); }
+  return app;
+}
+async function gateSignIn(btn) {
+  const email = gateEl("gateEmail").value.trim(), pass = gateEl("gatePass").value, errEl = gateEl("gateErr");
+  errEl.textContent = "";
+  if (email.indexOf("@") < 1 || !pass) { errEl.textContent = "Enter your email and password."; return; }
+  btn.disabled = true; btn.textContent = "Signing in…";
+  try {
+    const app = await tcbApp();
+    const r = await app.auth.signInWithEmailAndPassword(email, pass);
+    if (r && r.error) throw r.error;
+    const who = await gateState();
+    if (!who) { errEl.textContent = "That account is not a teacher account of this site."; return; }
+    gateEl("gatePass").value = "";
+    openGate(who.email || email);
+  } catch (e) {
+    const text = String((e && (e.message || e.code)) || e);
+    errEl.textContent = /credential|password|invalid|not found|401|400/i.test(text)
+      ? "Wrong email or password."
+      : "Could not sign in: " + text;
+  } finally {
+    btn.disabled = false; btn.textContent = "Sign in";
+  }
+}
+async function gateSignOut() {
+  try { await (await tcbApp()).auth.signOut(); } catch (e) {}
+  showGate("");
+}
+async function gateInit() {
+  if (typeof TCB_ENV === "undefined" || !TCB_ENV) { openGate(""); return; }     // no cloud on this site
+  let who = null;
+  try { who = await gateState(); } catch (e) { who = null; }
+  if (who) openGate(who.email); else showGate("");
+}
+/* the student site on the same browser signs in anonymously and replaces the stored credentials:
+   coming back to this tab re-checks, so the page locks itself again when that happened */
+document.addEventListener("visibilitychange", () => { if (!document.hidden) gateInit(); });
+gateInit();
 
 async function loadCloud(btn) {
   const errEl = document.getElementById("cloudErr");
