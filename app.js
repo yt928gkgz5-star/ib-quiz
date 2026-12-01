@@ -502,6 +502,28 @@ async function studentLoginRows(email, pinHash) {
   if (q.error) throw q.error;
   return (q.data || []).filter(row => row.pin === pinHash);
 }
+/* Marks made on question images (annotate.js): kept in the cloud table "annotations" for a signed-in
+   student, one row per question. A student who is not signed in keeps the marks in the browser only. */
+window.AnnoBackend = {
+  signedIn: () => !!session() && cloudOn(),
+  async list(chapterId) {
+    const me = session();
+    if (!me) return {};
+    const rows = await dbRows("annotations", { n: me.n, ch: chapterId });
+    const out = {};
+    (rows || []).forEach(r => { if (r && r.data && r.qi >= 0) out[r.qi] = { t: +r.t || 0, d: r.data }; });
+    return out;
+  },
+  async save(chapterId, qi, payload) {
+    const me = session();
+    if (!me) return;
+    const app = await tcbReady();
+    const row = { n: me.n, ch: chapterId, qi: qi, data: (payload && payload.d) || null, t: (payload && payload.t) || Date.now() };
+    const r = await app.rdb().from("annotations").upsert([row], { onConflict: "n,ch,qi" });
+    if (r.error) throw r.error;
+    return { t: row.t };
+  }
+};
 async function hasAccount(name) {
   if (!cloudOn() || !name) return false;
   try { return (await dbRows("students", { name: name })).length > 0; }
@@ -1464,6 +1486,8 @@ function renderQuiz() {
         : "Answer as many as you can, then submit. Correct answers appear with each question."}</div>`}
   </main>`;
   if (isFRQ && ch.marking === "teacher") initSketchPads();
+  // pen, highlighter and notes on the question images; read-only once the set is submitted
+  if (window.Anno) window.Anno.mount(app, { chapterId: ch.id, readOnly: state.submitted || !!state.reviewOnly });
 }
 
 /* ---------- class roster (from access code) ---------- */
