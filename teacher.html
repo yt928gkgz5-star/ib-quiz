@@ -869,8 +869,11 @@ function quizOrder(c) {                    // sort quizzes the way students see 
   return [LEVEL_RANK[c.level] === undefined ? 9 : LEVEL_RANK[c.level], c.paper === "MCQ" ? 0 : c.paper === "P2" ? 1 : 2, +n[1], c.ch];
 }
 function fillCloudFilters() {
-  const keepG = cloudGroup.value, keepC = cloudCh.value;
-  const groups = [...new Set(cloudAllRows.map(r => r.group))].sort();
+  const keepCls = cloudCls.value, keepG = cloudGroup.value, keepC = cloudCh.value;
+  const classes = [...new Set(cloudAllRows.map(r => r.cls).filter(Boolean))].sort();
+  cloudCls.innerHTML = `<option value="">All classes</option>` + classes.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  if (classes.includes(keepCls)) cloudCls.value = keepCls;
+  const groups = [...new Set(cloudAllRows.map(r => r.group).filter(Boolean))].sort();
   cloudGroup.innerHTML = `<option value="">All sections</option>` + groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
   if (groups.includes(keepG)) cloudGroup.value = keepG;
   fillQuizFilter();
