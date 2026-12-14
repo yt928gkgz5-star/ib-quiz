@@ -288,3 +288,18 @@ header.site .inner { position: relative; padding-top: 46px; }
 .fwpart .fwlvl + .fwlvl { border-top: 1px dashed var(--line); padding-top: 12px; }
 .fwpart .fwtag { min-width: 30px; }
 .fwblank { display: inline-flex; align-items: center; padding: 10px 14px; border: 1.5px dashed #B9C7D8; border-radius: 10px; color: var(--muted); font-size: 13px; min-width: 220px; }
+
+/* ---------- work saved for later (2026-12-14) ---------- */
+/* what is saved, at the right end of the progress row of a quiz */
+.draftstatus { margin-left: auto; font-size: 12px; color: var(--ok); white-space: nowrap; }
+.draftstatus:empty { display: none; }
+/* the two buttons under the questions: submit, or keep the answers and come back */
+.submitbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+/* a chapter with answers that were kept but not submitted */
+.badge.prog { color: #8A5A00; background: #FFF4D6; border-color: #EBD28F; }
+.chapter.task .badge.prog { color: #8A5A00; background: #FFF4D6; border-color: #EBD28F; }
+.fwitem.inprog { border-color: #E3C46A; background: #FFFBEB; }
+.fwitem.inprog span { color: #8A5A00; }
+/* said once on the list after "Save for later" */
+.notice { background: #E9F5EE; border: 1px solid #B7E0CF; border-radius: 10px; padding: 12px 16px; font-size: 14px;
+  line-height: 1.55; color: var(--ink); margin-bottom: 12px; }

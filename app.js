@@ -524,6 +524,35 @@ window.AnnoBackend = {
     return { t: row.t };
   }
 };
+/* ---------- work saved for later ----------
+   A student who has not finished can keep the answers and come back later. They are always kept in
+   this browser (draft:<chapter id>) and, for a signed-in student, in the cloud table "drafts" as well
+   (one row per student and chapter), so the work continues on another device. The row is removed
+   when the set is submitted. The table is made by cloudbase-drafts.sql; until it exists, a signed-in
+   student simply keeps the answers on this device, as anyone without an account does.          */
+window.DraftBackend = {
+  signedIn: () => !!session() && cloudOn(),
+  async get(chapterId) {
+    const me = session();
+    if (!me) return null;
+    const rows = await dbRows("drafts", { n: me.n, ch: chapterId });
+    const r = rows && rows[0];
+    if (!r) return null;
+    return { t: +r.t || 0, date: r.date || "", data: draftDataOf(r.data) };
+  },
+  async save(chapterId, payload) {                 // payload null = the saved work is given up
+    const me = session();
+    if (!me) return;
+    const db = (await tcbReady()).rdb().from("drafts");
+    if (payload) {
+      const r = await db.upsert([{ n: me.n, ch: chapterId, data: payload.data, t: payload.t, date: payload.date || "" }], { onConflict: "n,ch" });
+      if (r.error) throw r.error;
+    } else {
+      const r = await db.delete().eq("n", me.n).eq("ch", chapterId);
+      if (r.error) throw r.error;
+    }
+  }
+};
 async function hasAccount(name) {
   if (!cloudOn() || !name) return false;
   try { return (await dbRows("students", { name: name })).length > 0; }
@@ -625,6 +654,8 @@ async function accountSignIn() {
     state.name = name;
     refreshOwned();
     refreshAssigned();
+    refreshDrafts();
+    if (window.Anno) Anno.flush();                    // marks made before signing in go to the account now
     renderAccount();
   } catch (e) {
     errEl.textContent = "Sign-in failed: " + (e.message || e);
@@ -735,6 +766,20 @@ function reviewFromHistory(el) {
    A quiz the student has finished (saved on this device, or on record for their account) stays
    open for them; chapters that were never assigned and never done remain locked. */
 let ownedIds = new Set();
+let cloudDrafts = {};                                // chapter id -> { t, date, data }; the signed-in student's saved work
+function refreshDrafts() {
+  cloudDrafts = {};
+  const me = session();
+  if (!me || !cloudOn()) return Promise.resolve();
+  return dbRows("drafts", { n: me.n }).then(rows => {
+    cloudDrafts = {};
+    (rows || []).forEach(r => {
+      const data = r && r.ch ? draftDataOf(r.data) : null;
+      if (data) cloudDrafts[r.ch] = { t: +r.t || 0, date: r.date || "", data };
+    });
+    if (state.view === "home" || state.view === "hub") render();
+  }).catch(() => {});                               // offline, or the drafts table does not exist yet
+}
 function refreshOwned() {
   ownedIds = new Set();
   for (let i = 0; i < localStorage.length; i++) {
@@ -743,6 +788,7 @@ function refreshOwned() {
   }
   const me = session();
   if (me && cloudOn()) {
+    refreshDrafts();
     dbRows("attempts", { n: me.name }).then(rows => {
       rows.forEach(r => { if (r.ch) ownedIds.add(r.ch); });
       if (state.view === "home") render();
@@ -801,8 +847,8 @@ function tasksHTML() {
     return `<div class="chapter task" onclick="openById('${escAttr(r.ch)}')">
       <div class="chapter-main"><div class="chapter-no small">${escHTML(LEVEL_LABELS[levelKeyOf(ch)] || "")}</div>
         <div><h3>${escHTML(ch.title)}</h3>
-          <div class="meta">${escHTML(paperLabel(levelKeyOf(ch), ch.paper || "MCQ"))} · ${ch.questions.length} questions${setOn}</div></div>
-      </div><div class="badge">Open</div></div>`;
+          <div class="meta">${escHTML(paperLabel(levelKeyOf(ch), ch.paper || "MCQ"))} · ${ch.questions.length} questions${setOn}${draftInfo(ch) ? " · " + draftInfo(ch).answered + "/" + ch.questions.length + " answered" : ""}</div></div>
+      </div><div class="badge${draftInfo(ch) ? " prog" : ""}">${draftInfo(ch) ? "Continue" : "Open"}</div></div>`;
   }).join("");
   return head + items;
 }
@@ -967,6 +1013,15 @@ function render() {
   else if (state.view === "quiz") renderQuiz();
   else if (state.view === "account") renderAccount();
   else renderResult();
+  if (state.notice) {                                // e.g. "Saved — not submitted" after "Save for later"
+    const main = app.querySelector("main.wrap");
+    if (main) {
+      const box = document.createElement("div");
+      box.className = "notice"; box.innerHTML = state.notice;
+      main.insertBefore(box, main.firstChild);
+    }
+    state.notice = null;
+  }
 }
 
 /* ---------- grade frameworks (framework.js): the first page of a signed-in student ---------- */
@@ -988,7 +1043,9 @@ function fwLocked() {
 function fwQuizChip(ch, text, sub) {
   if (!ch) return "";
   const open = isAllowed(ch);
-  return `<a class="fwitem${open ? "" : " locked"}" title="${escAttr(ch.title)}" onclick="${open ? `openById('${escAttr(ch.id)}')` : "fwLocked()"}"><b>${escHTML(text)}</b><span>${escHTML(sub || (ch.questions.length + " questions"))}</span></a>`;
+  const d = draftInfo(ch);
+  const line = d ? "In progress · " + d.answered + "/" + d.total + " answered" : (sub || (ch.questions.length + " questions"));
+  return `<a class="fwitem${open ? "" : " locked"}${d ? " inprog" : ""}" title="${escAttr(ch.title)}" onclick="${open ? `openById('${escAttr(ch.id)}')` : "fwLocked()"}"><b>${escHTML(text)}</b><span>${escHTML(line)}</span></a>`;
 }
 function fwCourseItem(id) {
   const c = (typeof COURSES === "undefined" ? [] : COURSES).find(x => x.id === id);
@@ -1185,8 +1242,10 @@ function renderLevelHome() {
     const ch = x.ch, i = x.i;
     const a = chapterStats(ch);
     const allowed = isAllowed(ch);
+    const d = draftInfo(ch);
     const badge = !allowed
       ? `<div class="badge lock">Locked</div>`
+      : d ? `<div class="badge prog">In progress</div>`
       : (a ? `<div class="badge done">${a.score}/${a.total}</div>` : `<div class="badge">${ch.questions.length} Q</div>`);
     const isSub = ch.id.indexOf(".") > -1;
     const tag = isSub ? ch.id.replace("ch", "") : String(group.indexOf(x) + 1).padStart(2, "0");
@@ -1198,7 +1257,7 @@ function renderLevelHome() {
         <div class="chapter-no${isSub ? " small" : ""}">${tag}</div>
         <div>
           <h3>${ch.title}</h3>
-          <div class="meta">${ch.level}${a ? " · last score " + a.score + "/" + a.total : ""}</div>
+          <div class="meta">${ch.level}${a ? " · last score " + a.score + "/" + a.total : ""}${d ? " · " + d.answered + "/" + d.total + " answered, not submitted yet" : ""}</div>
         </div>
       </div>${badge}
     </div>`;
@@ -1288,11 +1347,6 @@ function openChapter(i) {
     state.submitted = true;
     state.reviewDate = saved.date || "";
   }
-  if (ch.paper === "FRQ" && ch.marking === "teacher" && !state.submitted) {
-    let draft = null;
-    try { draft = JSON.parse(localStorage.getItem("draft:" + ch.id) || "null"); } catch (e) {}
-    if (draft) { state.answers = draft.answers || {}; state.sketches = draft.sketches || {}; }
-  }
   if (ch.paper === "FRQ" && saved && saved.kind === "frq") {
     state.answers = saved.answers || {};
     state.frqResults = saved.results || ch.questions.map((q, qi) => gradeFRQ(q, state.answers[qi]));
@@ -1305,11 +1359,14 @@ function openChapter(i) {
     state.submitted = true;
     state.reviewDate = saved.date || "";
   }
+  if (!state.submitted) restoreDraft(ch);            // answers kept with "Save for later" (or by the autosave)
   render(); window.scrollTo(0, 0);
 }
 
 function reviewAttempt() { state.view = "quiz"; render(); window.scrollTo(0, 0); }
 function startFresh() {
+  const ch = activeChapters()[state.chapter];
+  if (ch) clearDraft(ch);
   state.answers = {}; state.marks = {}; state.sketches = {}; state.frqResults = null; state.submitted = false; state.marking = false; state.reviewDate = null; state.reviewOnly = false; state.page = 0;
   render(); window.scrollTo(0, 0);
 }
@@ -1466,7 +1523,8 @@ function renderQuiz() {
     </div>`}
     ${reviewBar}
     <div class="progress"><div class="progress-bar"><i id="progBar" style="width:${Math.round(100 * answered / total)}%"></i></div>
-      <span id="progText">${answered} / ${total} answered</span></div>
+      <span id="progText">${answered} / ${total} answered</span>
+      <span id="draftStatus" class="draftstatus" aria-live="polite"></span></div>
     ${introBar}
     ${teacherNote}
     ${p2bar}
@@ -1477,7 +1535,8 @@ function renderQuiz() {
         ? `<button onclick="finish()">See my score</button>`
         : isP2 && state.marking
           ? `<button onclick="saveMarks()">Save my marks</button>`
-          : `<button onclick="submitQuiz()">Submit and mark</button>`}
+          : `<button onclick="submitQuiz()">Submit and mark</button>
+             <button class="ghost" id="saveLaterBtn" onclick="saveForLater(this)">Save for later</button>`}
     </div>
     ${state.submitted ? "" : `<div class="footnote">${isFRQ
       ? "Write your answers in full sentences. Marks are awarded per marking point — partial credit is given automatically, and the model answer appears after you submit."
@@ -1486,8 +1545,10 @@ function renderQuiz() {
         : "Answer as many as you can, then submit. Correct answers appear with each question."}</div>`}
   </main>`;
   if (isFRQ && ch.marking === "teacher") initSketchPads();
-  // pen, highlighter and notes on the question images; read-only once the set is submitted
-  if (window.Anno) window.Anno.mount(app, { chapterId: ch.id, readOnly: state.submitted || !!state.reviewOnly });
+  // pen, highlighter and notes on the question images. They are the student's own working, so they
+  // stay on show and can still be added to after the set is submitted (when the answers are reviewed)
+  if (window.Anno) window.Anno.mount(app, { chapterId: ch.id });
+  draftStatus();
 }
 
 /* ---------- class roster (from access code) ---------- */
@@ -1529,6 +1590,7 @@ function pick(btn) {
   if (state.submitted) return;
   const qi = +btn.dataset.q, oi = +btn.dataset.o;
   state.answers[qi] = oi;
+  saveDraft();
   btn.parentElement.querySelectorAll(".opt").forEach(b => b.classList.remove("sel"));
   btn.classList.add("sel");
   const total = activeChapters()[state.chapter].questions.length;
@@ -1585,7 +1647,24 @@ async function submitQuiz() {
   if (isFRQ && ch.marking !== "teacher") state.frqResults = ch.questions.map((q, qi) => gradeFRQ(q, state.answers[qi]));
   if (isP2) { state.marking = true; render(); window.scrollTo(0, 0); return; }
   state.submitted = true;
+  if (window.Anno) window.Anno.flush();               // marks made a moment ago are not left waiting
+  const { s, t } = score();
+  recordAttempt(ch, s, t);                           // on record from the moment "Submit and mark" is tapped
   render(); window.scrollTo(0, 0);
+}
+
+/* "Save for later": keep what is answered so far and go back to the list; nothing is submitted */
+async function saveForLater(btn) {
+  const ch = activeChapters()[state.chapter];
+  if (!ch || state.submitted) return;
+  if (!draftHasContent(ch)) { goHome(); return; }
+  saveDraft();
+  btn.disabled = true; btn.textContent = "Saving…";
+  let where = "on this device";
+  if (DraftBackend.signedIn() && await flushDraft(6000)) where = "in your account";
+  state.notice = `<b>Saved — not submitted.</b> Your answers to <b>${escHTML(ch.title)}</b> are kept ${where}. ` +
+    `Open it again whenever you want to go on; they will be there.`;
+  goHome();
 }
 
 /* ---------- sketch pads for teacher-marked FRQ sets ---------- */
@@ -1637,15 +1716,114 @@ function initSketchPads() {
   });
 }
 
-/* draft autosave for FRQ sets (typed answers + sketches), restored on reopen */
+/* ---------- work saved for later ----------
+   Every answer (a chosen option, typed text, a sketch) is saved to this browser at once, and a
+   signed-in student's answers are also kept in the cloud table "drafts" a moment later. Opening the
+   chapter again brings them back, here or on another device. See DraftBackend above.            */
+let draftTimer = 0;
+function draftData() { return { answers: state.answers, sketches: state.sketches || {}, page: state.page }; }
+function draftDataOf(d) {                            // a cloud column may come back as text or as an object
+  if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { d = null; } }
+  return d && typeof d === "object" && d.answers && typeof d.answers === "object" ? d : null;
+}
+function answeredCount(ch, answers) {
+  if (!answers) return 0;
+  const typed = ch.paper === "FRQ" || isStructPaper(ch.paper);   // anything else is multiple choice (paper may be left out)
+  return ch.questions.reduce((n, q, qi) => n + (typed ? (String(answers[qi] || "").trim() ? 1 : 0) : (answers[qi] !== undefined && answers[qi] !== null ? 1 : 0)), 0);
+}
+function draftHasContent(ch) {
+  if (answeredCount(ch, state.answers)) return true;
+  return !!(state.sketches && Object.keys(state.sketches).some(k => state.sketches[k]));
+}
+function readLocalDraft(ch) {
+  try { return draftDataOf(localStorage.getItem("draft:" + ch.id)); } catch (e) { return null; }
+}
 function saveDraft() {
   const ch = activeChapters()[state.chapter];
-  if (!ch || ch.paper !== "FRQ" || state.submitted) return;
+  if (!ch || state.submitted || state.reviewOnly || !draftHasContent(ch)) return;
+  state.draftT = Date.now();
+  state.draftDate = state.draftDate || nowStamp();
   try {
-    localStorage.setItem("draft:" + ch.id, JSON.stringify({
-      answers: state.answers, sketches: state.sketches || {}, date: nowStamp()
-    }));
-  } catch (e) { /* storage full — keep going without drafts */ }
+    localStorage.setItem("draft:" + ch.id, JSON.stringify(Object.assign({ t: state.draftT, date: state.draftDate }, draftData())));
+  } catch (e) { /* storage full or blocked: the cloud copy is still made */ }
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => { draftTimer = 0; flushDraft(); }, 1500);
+  draftStatus();
+}
+function clearDraft(ch) {
+  try { localStorage.removeItem("draft:" + ch.id); } catch (e) {}
+  if (ch && DraftBackend.signedIn()) DraftBackend.save(ch.id, null).catch(() => {});
+  state.draftT = 0; state.draftCloudT = 0; state.draftFail = false;
+}
+/* sends the latest answers to the cloud; resolves to true when they are there */
+function flushDraft(timeout) {
+  const ch = activeChapters()[state.chapter];
+  if (!ch || state.submitted || state.reviewOnly || !DraftBackend.signedIn()) return Promise.resolve(false);
+  if (state.draftBusy) return timeout ? Promise.race([state.draftBusy, new Promise(r => setTimeout(() => r(false), timeout))]) : state.draftBusy;
+  const run = (async () => {
+    let ok = true;
+    for (let i = 0; i < 4; i++) {                    // answers may change while the copy is on its way
+      const t = state.draftT || 0;
+      if (t <= (state.draftCloudT || 0)) break;
+      try {
+        await DraftBackend.save(ch.id, { t, date: state.draftDate || "", data: draftData() });
+        state.draftCloudT = t; state.draftFail = false;
+      } catch (e) { ok = false; state.draftFail = true; break; }   // offline, or the drafts table does not exist yet
+    }
+    return ok;
+  })();
+  state.draftBusy = run.then(ok => { state.draftBusy = null; draftStatus(); return ok; }, () => { state.draftBusy = null; draftStatus(); return false; });
+  return flushDraft(timeout);
+}
+/* what is saved, said next to the progress bar */
+function draftStatus() {
+  const el = document.getElementById("draftStatus");
+  if (!el) return;
+  const ch = activeChapters()[state.chapter];
+  if (!ch || state.submitted || !draftHasContent(ch)) { el.textContent = ""; return; }
+  el.textContent = !DraftBackend.signedIn() || state.draftFail ? "Saved on this device"
+    : state.draftBusy || draftTimer || (state.draftT || 0) > (state.draftCloudT || 0) ? "Saving…" : "Saved";
+}
+/* the answers kept for a chapter: the newer of this browser's copy and the cloud copy */
+function draftInfo(ch) {
+  let d = readLocalDraft(ch);
+  const c = cloudDrafts[ch.id];
+  if (c && (!d || c.t > (d.t || 0))) d = Object.assign({ date: c.date }, c.data);
+  if (!d) return null;
+  const answered = answeredCount(ch, d.answers || {});
+  const sk = d.sketches ? Object.keys(d.sketches).some(k => d.sketches[k]) : false;
+  if (!answered && !sk) return null;
+  return { answered, total: ch.questions.length, date: d.date || "", t: d.t || 0 };
+}
+function applyDraft(ch, d) {
+  state.answers = d.answers || {};
+  state.sketches = d.sketches || {};
+  const size = ch.paper === "FRQ" ? 5 : isStructPaper(ch.paper) ? P2_PAGE_SIZE : PAGE_SIZE;
+  const pages = Math.ceil(ch.questions.length / size);
+  state.page = d.page >= 0 && d.page < pages ? d.page : 0;
+  state.draftT = +d.t || 0; state.draftDate = d.date || "";
+  state.draftCloudT = cloudDrafts[ch.id] && cloudDrafts[ch.id].t === state.draftT ? state.draftT : 0;
+}
+function restoreDraft(ch) {
+  const local = readLocalDraft(ch);
+  if (local) applyDraft(ch, local);
+  if (!DraftBackend.signedIn()) return;
+  const chapter = state.chapter, openedWith = state.draftT || 0;   // what this browser had when the chapter was opened
+  DraftBackend.get(ch.id).then(row => {
+    if (state.view !== "quiz" || state.chapter !== chapter || state.submitted) return;
+    if (!row || !row.data) { if (local) flushDraft(); return; }   // nothing in the cloud: this browser's answers are sent up
+    if ((state.draftT || 0) !== openedWith) return;                // something was answered here in the meantime: that comes first
+    if ((+row.t || 0) > (state.draftT || 0)) {           // the newest work was done on another device
+      applyDraft(ch, row.data);
+      state.draftT = +row.t || 0; state.draftDate = row.date || "";
+      state.draftCloudT = state.draftT;
+      keepLocalDraft(ch);                                 // and this browser keeps a copy from now on
+      render();
+    } else if ((state.draftT || 0) > (+row.t || 0)) flushDraft();   // this device has the newest
+  }).catch(() => {});
+}
+function keepLocalDraft(ch) {
+  try { localStorage.setItem("draft:" + ch.id, JSON.stringify(Object.assign({ t: state.draftT, date: state.draftDate || "" }, draftData()))); } catch (e) {}
 }
 
 function markInput(el) {
@@ -1700,6 +1878,47 @@ function score() {
   return { s, t: ch.questions.length };
 }
 
+/* The record of an attempt for the answers on the page: the score report (payload) and what is kept
+   for "My history" (saved). Reading it changes nothing. */
+function attemptRecord(ch, s, t) {
+  const isFRQ = ch.paper === "FRQ", isP2 = isStructPaper(ch.paper), isTeacher = isFRQ && ch.marking === "teacher";
+  const payload = {
+    n: state.name, c: ch.title, s: `${s}/${t}`,
+    a: isTeacher
+      ? ch.questions.map((q, qi) => (String(state.answers[qi] || "").trim() || (state.sketches && state.sketches[qi])) ? "1" : "0").join("-")
+      : isFRQ
+      ? ch.questions.map((q, qi) => ((state.frqResults && state.frqResults[qi]) || { s: 0 }).s).join("-")
+      : isP2
+        ? ch.questions.map((q, qi) => { const m = state.marks[qi]; return m ? m.g + "/" + m.t : "0/0"; }).join("-")
+        : ch.questions.map((q, qi) => state.answers[qi] !== undefined ? "ABCD"[state.answers[qi]] : "-").join(""),
+    d: nowStamp()
+  };
+  const saved = isTeacher
+    ? { score: 0, total: t, date: payload.d, kind: "frqT", answers: state.answers, sketches: state.sketches || {} }
+    : isFRQ
+    ? { score: s, total: t, date: payload.d, kind: "frq", answers: state.answers, results: state.frqResults }
+    : isP2
+      ? { score: s, total: t, date: payload.d, kind: "p2", answers: state.answers, marks: state.marks }
+      : { score: s, total: t, date: payload.d, kind: "mcq", answers: state.answers };
+  return { payload, saved };
+}
+/* Puts an attempt on record: this browser, the cloud (with a later retry from the next page load if
+   it cannot be reached now) and the list of chapters this student may open. The work saved for
+   later is given up, because it has now been submitted. */
+function recordAttempt(ch, s, t) {
+  const rec = attemptRecord(ch, s, t), payload = rec.payload, saved = rec.saved;
+  localStorage.setItem("attempt:" + ch.id, JSON.stringify(saved));
+  clearDraft(ch);
+  ownedIds.add(ch.id);
+  cloudReportAsync({
+    n: payload.n, cls: currentClass(), ch: ch.id, title: ch.title,
+    level: levelKeyOf(ch), paper: ch.paper || "MCQ",
+    s: s, t: t, detail: payload.a, date: payload.d, data: JSON.stringify(saved)
+  }).then(() => cloudMarkSynced(ch.id, payload.d))
+    .catch(err => console.warn("cloud report skipped:", err && err.message || err));
+  state.attempt = rec;
+  return rec;
+}
 function finish() {
   const ch = activeChapters()[state.chapter];
   const isFRQ = ch.paper === "FRQ";
@@ -1726,37 +1945,9 @@ function finish() {
     const given = state.answers[qi] !== undefined ? "ABCD"[state.answers[qi]] : "–";
     return `<span class="cell ${ok ? "ok" : "no"}" title="Q${qi + 1}: you ${given}, answer ${q.void ? "withdrawn" : answerText(q)}">${qi + 1}</span>`;
   }).join("");
-  const payload = {
-    n: state.name, c: ch.title, s: `${s}/${t}`,
-    a: isTeacher
-      ? ch.questions.map((q, qi) => (String(state.answers[qi] || "").trim() || (state.sketches && state.sketches[qi])) ? "1" : "0").join("-")
-      : isFRQ
-      ? ch.questions.map((q, qi) => ((state.frqResults && state.frqResults[qi]) || { s: 0 }).s).join("-")
-      : isP2
-        ? ch.questions.map((q, qi) => { const m = state.marks[qi]; return m ? m.g + "/" + m.t : "0/0"; }).join("-")
-        : ch.questions.map((q, qi) => state.answers[qi] !== undefined ? "ABCD"[state.answers[qi]] : "-").join(""),
-    d: nowStamp()
-  };
+  const rec = state.reviewOnly ? attemptRecord(ch, s, t) : (state.attempt || recordAttempt(ch, s, t));
+  const payload = rec.payload, saved = rec.saved;
   const code = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
-  const saved = isTeacher
-    ? { score: 0, total: t, date: payload.d, kind: "frqT", answers: state.answers, sketches: state.sketches || {} }
-    : isFRQ
-    ? { score: s, total: t, date: payload.d, kind: "frq", answers: state.answers, results: state.frqResults }
-    : isP2
-      ? { score: s, total: t, date: payload.d, kind: "p2", answers: state.answers, marks: state.marks }
-      : { score: s, total: t, date: payload.d, kind: "mcq", answers: state.answers };
-  if (!state.reviewOnly) {                       // reviewing an old attempt must not overwrite or re-send it
-    localStorage.setItem("attempt:" + ch.id, JSON.stringify(saved));
-    localStorage.removeItem("draft:" + ch.id);
-    ownedIds.add(ch.id);
-    cloudReportAsync({
-      n: payload.n, cls: currentClass(), ch: ch.id, title: ch.title,
-      level: levelKeyOf(ch), paper: ch.paper || "MCQ",
-      s: s, t: t, detail: payload.a, date: payload.d, data: JSON.stringify(saved)
-    }).then(() => cloudMarkSynced(ch.id, payload.d))
-      .catch(err => console.warn("cloud report skipped:", err && err.message || err));
-  }
-
   app.innerHTML = `
   <header class="site small"><div class="inner">
     <div class="back" onclick="goHome()">← ${isPastPaperLevel(ch.level2) ? "All sets" : "All chapters"}</div>
@@ -1800,3 +1991,5 @@ refreshOwned();
 refreshAssigned();
 render();
 backfillLocalAttempts();
+// marks and answers made a moment ago are sent now when the page is closed or hidden
+window.addEventListener("pagehide", () => { if (window.Anno) Anno.flush(); flushDraft(); });
