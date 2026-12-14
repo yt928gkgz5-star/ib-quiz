@@ -254,6 +254,7 @@
       if (!p) return;
       if (v.tool === "e") { v.cur = { erase: true }; if (eraseAt(p.x, p.y, svg.__W || 1000)) changed(); return; }
       if (v.d.s.length >= MAX_STROKES) return;
+      v.t0 = Date.now();
       v.cur = { t: v.tool, w: v.tool === "p" ? PEN_W : HL_W, p: [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10] };
       v.d.s.push(v.cur);
       draw(svg, v.d);
@@ -265,7 +266,13 @@
       if (!p) return;
       var edge = 0.03 * (svg.__W || 1000);
       if (p.x < -edge || p.y < -edge || p.x > (svg.__W || 1000) + edge || p.y > (svg.__H || 600) + edge) {
+        var cur = v.cur;
         stop();                                             // the pen has left the picture: the stroke ends at its edge
+        // a quick swipe that runs off the picture is a try at scrolling the page, not a mark: it is not kept
+        if (!cur.erase && Date.now() - v.t0 < 500) {
+          var at = v.d.s.indexOf(cur);
+          if (at > -1) { v.d.s.splice(at, 1); changed(); }
+        }
         return;
       }
       if (v.cur.erase) { if (eraseAt(p.x, p.y, svg.__W || 1000)) changed(); return; }
