@@ -144,7 +144,19 @@
     var W = v.img.naturalWidth || 1000, H = v.img.naturalHeight || 600;
     v.svg.setAttribute("viewBox", "0 0 " + W + " " + H);
     v.svg.__W = W; v.__H = H;
+    place(v);
     draw(v.svg, v.d);
+  }
+  /* The overlay is laid exactly over the picture of the image (its box without the border), so that
+     a stroke appears where the pen tip is, whatever the image's size, margins or border on this page. */
+  function place(v) {
+    var w = v.img.clientWidth, h = v.img.clientHeight;      // the picture, without the border
+    if (!w || !h) return;                                   // not loaded or laid out yet
+    var st = v.svg.style;
+    st.left = (v.img.offsetLeft + v.img.clientLeft) + "px";
+    st.top = (v.img.offsetTop + v.img.clientTop) + "px";
+    st.width = w + "px";
+    st.height = h + "px";
   }
 
   function build(art, img, chapterId, qi, readOnly) {
@@ -172,9 +184,10 @@
       '<button type="button" class="annob announdo" title="Remove the last stroke">Undo</button>' +
       '<button type="button" class="annob annoclear" title="Remove every stroke on this question">Clear</button>' +
       '<span class="annosave" aria-live="polite"></span>' +
+      '<span class="annohint"></span>' +
       '<button type="button" class="annob annonoteb" title="Write a note next to the question">Notes</button>';
     wrap.parentNode.insertBefore(tools, wrap.nextSibling);
-    var statusEl = tools.querySelector(".annosave");
+    var statusEl = tools.querySelector(".annosave"), hint = tools.querySelector(".annohint");
     statuses.push({ chapterId: chapterId, qi: qi, el: statusEl });
 
     var note = document.createElement("textarea");
@@ -217,6 +230,7 @@
         tools.querySelectorAll(".annob[data-tool]").forEach(function (x) { x.classList.toggle("on", x.dataset.tool === t); });
         svg.classList.toggle("drawing", t !== "none");
         wrap.classList.toggle("drawing", t !== "none");
+        hint.textContent = t === "none" ? "" : "To scroll the page, tap the tool again to switch it off";
       };
     });
     tools.querySelector(".announdo").onclick = function () { if (v.d.s.pop() !== undefined) changed(); };
@@ -228,13 +242,16 @@
 
     function nat(e) {
       var r = svg.getBoundingClientRect(), W = svg.__W || 1000, H = svg.__H || 600;
+      if (!r.width || !r.height) return null;                // the picture is not on the page (yet): nothing to draw on
       return { x: (e.clientX - r.left) * W / (r.width || 1), y: (e.clientY - r.top) * H / (r.height || 1), step: 1.5 * W / (r.width || 1) };
     }
     svg.addEventListener("pointerdown", function (e) {
       if (v.tool === "none") return;
       e.preventDefault();
       try { svg.setPointerCapture(e.pointerId); } catch (err) { /* not supported: the stroke simply ends earlier */ }
+      place(v);
       var p = nat(e);
+      if (!p) return;
       if (v.tool === "e") { v.cur = { erase: true }; if (eraseAt(p.x, p.y, svg.__W || 1000)) changed(); return; }
       if (v.d.s.length >= MAX_STROKES) return;
       v.cur = { t: v.tool, w: v.tool === "p" ? PEN_W : HL_W, p: [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10] };
@@ -245,6 +262,12 @@
       if (!v.cur) return;
       e.preventDefault();
       var p = nat(e);
+      if (!p) return;
+      var edge = 0.03 * (svg.__W || 1000);
+      if (p.x < -edge || p.y < -edge || p.x > (svg.__W || 1000) + edge || p.y > (svg.__H || 600) + edge) {
+        stop();                                             // the pen has left the picture: the stroke ends at its edge
+        return;
+      }
       if (v.cur.erase) { if (eraseAt(p.x, p.y, svg.__W || 1000)) changed(); return; }
       var n = v.cur.p.length, dx = p.x - v.cur.p[n - 2], dy = p.y - v.cur.p[n - 1];
       if (dx * dx + dy * dy < p.step * p.step) return;
@@ -265,7 +288,9 @@
   var css =
     ".annowrap{position:relative;display:block}" +
     ".annowrap .qimg{display:block}" +
-    ".annosvg{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:visible}" +
+    ".annosvg{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:hidden}" +
+    ".annohint{flex-basis:100%;font-size:12px;color:#6B7C93}" +
+    ".annohint:empty{display:none}" +
     ".annowrap.drawing .annosvg{pointer-events:auto;touch-action:none;cursor:crosshair}" +
     ".annotools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}" +
     ".annob{font:inherit;font-size:13px;line-height:1;min-height:34px;padding:0 12px;border-radius:999px;border:1px solid #C9D6E5;background:#fff;color:#17304F;cursor:pointer}" +
@@ -290,6 +315,10 @@
       var st = document.createElement("style");
       st.id = "anno-style"; st.textContent = css;
       document.head.appendChild(st);
+    }
+    if (!state.resized) {                                   // the picture changes size with the page: the overlay follows it
+      state.resized = true;
+      window.addEventListener("resize", function () { views.forEach(place); });
     }
     var n = 0;
     root.querySelectorAll("article.q").forEach(function (art) {
