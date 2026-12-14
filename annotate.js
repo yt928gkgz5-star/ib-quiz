@@ -226,6 +226,7 @@
     tools.querySelectorAll(".annob[data-tool]").forEach(function (b) {
       b.onclick = function () {
         var t = v.tool === b.dataset.tool ? "none" : b.dataset.tool;
+        if (t === "none") stop();
         v.tool = t;
         tools.querySelectorAll(".annob[data-tool]").forEach(function (x) { x.classList.toggle("on", x.dataset.tool === t); });
         svg.classList.toggle("drawing", t !== "none");
@@ -286,8 +287,16 @@
       draw(svg, v.d);
     });
     var stop = function () { if (v.cur) { v.cur = null; save(v); } };
+    // The pen may be lifted after the finger has moved off the picture, or while the page is being
+    // scrolled. Without these listeners such a movement was added to the previous stroke, which then
+    // appeared as a long line running down the question from where the student first touched it.
     svg.addEventListener("pointerup", stop);
     svg.addEventListener("pointercancel", stop);
+    svg.addEventListener("lostpointercapture", stop);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
+    window.addEventListener("scroll", stop, true);
     draw(svg, v.d);
     tell(chapterId, qi);
   }
